@@ -13,6 +13,6 @@ The game requests 8x multisampled textures, which Apple Silicon GPUs don't suppo
 
 Requires macOS 15 or later. **Undo Fix** reverts all changes.
 
-**Sikarugir support is in beta and needs more testing.** Enable DXMT in your Steam wrapper. If you try it, [report how it goes](https://github.com/macprotips/yakuza6-cx-fix/issues) and include your macOS version and Wine engine.
+**Sikarugir support is in beta and needs more testing.** If you try it, [report how it goes](https://github.com/macprotips/yakuza6-cx-fix/issues) and include your macOS version and Wine engine.
 
 Not affiliated with SEGA or CodeWeavers.
