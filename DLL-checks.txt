@@ -1,7 +1,0 @@
-info:  Maximum supported feature level: D3D_FEATURE_LEVEL_11_1
-info:  Using feature level D3D_FEATURE_LEVEL_11_0
-device HRESULT=00000000
-texture HRESULT=00000000
-actual samples=4 (expected 4)
-DirectInput forward HRESULT=00000000
-PASS bundled DLL, default-on sample substitution, DirectInput forwarding

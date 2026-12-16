@@ -1,7 +1,0 @@
-PASS apply, existing-mod backup, registry override, idempotent reapply
-PASS multi-bottle ownership and full undo
-PASS apply and undo with no existing DLL or override
-PASS rollback after registry failure
-PASS running-game protection and changed-file protection
-PASS Steam discovery, external-drive mapping, manual selection, executable validation
-All installer tests passed. No real bottles or game files were changed.
