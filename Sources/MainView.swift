@@ -1,8 +1,71 @@
 import AppKit
 import SwiftUI
 
+struct PlatformFlow: View {
+    @State private var platform: FixPlatform?
+
+    var body: some View {
+        Group {
+            if let platform {
+                MainView(platform: platform) { self.platform = nil }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("How do you run Yakuza 6?")
+                        .font(.system(size: 15, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: 0) {
+                        ForEach(Array(FixPlatform.allCases.enumerated()), id: \.element) { index, choice in
+                            if index > 0 { Divider().padding(.leading, 14) }
+                            PlatformRow(platform: choice) { platform = choice }
+                        }
+                    }
+                    .background(Color.primary.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)))
+                }
+                .padding(20)
+                .frame(width: 420)
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct PlatformRow: View {
+    let platform: FixPlatform
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(platform.title)
+                    .font(.system(size: 14, weight: .semibold))
+                Text("Steam \(platform.setupName.lowercased())")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(hovering ? Color.primary.opacity(0.05) : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(platform.title)
+        .accessibilityHint("Open the \(platform.title) setup")
+    }
+}
+
 struct MainView: View {
-    @StateObject var model = FixModel()
+    @StateObject private var model: FixModel
+    let onBack: () -> Void
+
+    init(platform: FixPlatform, onBack: @escaping () -> Void) {
+        _model = StateObject(wrappedValue: FixModel(platform: platform))
+        self.onBack = onBack
+    }
     @State private var artwork: NSImage?
     @State private var showErrorDetails = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -10,16 +73,16 @@ struct MainView: View {
     private let green = Color(nsColor: .systemGreen)
 
     var body: some View {
-        VStack(spacing: 0) {
-            gameHeader
-            Divider().padding(.vertical, 14)
-            bottleRow
-            statusPanel.padding(.top, 12)
-            actions.padding(.top, 17)
+        VStack(spacing: 16) {
+            navigationRow
+            VStack(spacing: 12) {
+                setupPanel
+                statusPanel
+            }
+            actions
         }
-        .padding(22)
+        .padding(20)
         .frame(width: 540)
-        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { model.refresh() }
         .task(id: model.game) {
             artwork = nil
@@ -35,6 +98,35 @@ struct MainView: View {
         }
     }
 
+    private var navigationRow: some View {
+        HStack {
+            Button(action: onBack) {
+                Label("Platforms", systemImage: "chevron.left")
+            }
+            .disabled(model.busy)
+            .help("Return to platform selection")
+            Spacer()
+            Text(model.platform.title)
+                .font(.system(size: 13, weight: .semibold))
+        }
+    }
+
+    private var setupPanel: some View {
+        VStack(spacing: 0) {
+            gameHeader.padding(12)
+            Divider().padding(.horizontal, 12)
+            setupRow
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+        }
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.primary.opacity(0.08))
+                .allowsHitTesting(false)
+        }
+    }
+
     private var gameHeader: some View {
         HStack(alignment: .center, spacing: 12) {
             Group {
@@ -42,15 +134,15 @@ struct MainView: View {
                     Image(nsImage: artwork).resizable().scaledToFit()
                 } else {
                     Image(systemName: "gamecontroller")
-                        .font(.system(size: 22, weight: .regular))
+                        .font(.system(size: 19, weight: .regular))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.primary.opacity(0.05))
                 }
             }
-            .frame(width: 56, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 11))
-            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.primary.opacity(0.07)))
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.07)))
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -74,47 +166,49 @@ struct MainView: View {
 
             Menu {
                 Button("Find Game Automatically") { model.refresh(preferDetected: true) }
-                    .help("Search CrossOver bottles and connected Steam libraries for Yakuza 6.")
+                    .help("Search \(model.platform.title) and connected Steam libraries.")
                 Button("Choose Game Manually…", action: model.chooseGame)
             } label: {
-                Text("Choose…")
+                Text("Game Files…")
             }
             .menuStyle(.borderedButton)
-            .controlSize(.large)
             .fixedSize()
-            .accessibilityLabel("Choose Game")
+            .accessibilityLabel("Game Files")
             .help("Find Yakuza 6 or choose its folder manually")
             .disabled(model.busy)
         }
         .foregroundStyle(.primary)
     }
 
-    private var bottleRow: some View {
-        let selection = Binding(get: { model.bottleID }, set: { id in
-            model.bottleID = id
-            model.clearFeedback()
-            model.updateSelection()
+    private var setupRow: some View {
+        let selection = Binding(get: { model.prefixID }, set: { id in
+            if let prefix = model.prefixes.first(where: { $0.id == id }) { model.select(prefix) }
         })
+        let setup = model.platform.setupName
         return HStack(spacing: 12) {
-            Text("CrossOver Bottle")
+            Text(setup)
                 .foregroundStyle(.secondary)
+                .frame(width: 56, alignment: .leading)
                 .accessibilityHidden(true)
-            Picker("CrossOver Bottle", selection: selection) {
-                if model.bottleID.isEmpty { Text("Select a bottle").tag("") }
-                ForEach(model.bottles) { bottle in Text(bottle.name).tag(bottle.id) }
+            Picker(setup, selection: selection) {
+                if model.prefixID.isEmpty { Text("Select a \(setup.lowercased())").tag("") }
+                ForEach(model.prefixes) { prefix in Text(prefix.name).tag(prefix.id) }
             }
             .labelsHidden()
             .pickerStyle(.menu)
-            .controlSize(.large)
-            .frame(width: 265, alignment: .leading)
-            .help("Select the CrossOver bottle that contains Steam")
-            .disabled(model.busy)
+            .frame(maxWidth: 240, alignment: .leading)
+            .disabled(model.busy || model.prefixes.isEmpty)
             Spacer(minLength: 0)
+            Button("Choose…") {
+                switch model.platform {
+                case .crossOver: model.chooseBottle()
+                case .sikarugir: model.chooseWrapper()
+                }
+            }
+            .accessibilityLabel("Choose \(model.platform.title) \(setup)")
+            .disabled(model.busy)
         }
         .font(.system(size: 13))
-        .padding(.horizontal, 13)
-        .frame(height: 45)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
     }
 
     private var status: FixStatus {
@@ -123,12 +217,17 @@ struct MainView: View {
             return FixStatus(model.failedActivity?.failureTitle ?? "Couldn’t complete the selection", detail: error, kind: .error)
         }
         if model.installed {
-            let detail = model.steamAvailable ? model.notice : "Steam is missing from this bottle."
+            let detail = model.steamAvailable ? model.notice : "Steam is missing from this \(model.platform.setupName.lowercased())."
             return FixStatus("Fix applied", detail: detail, kind: .success)
         }
+        if model.prefix == nil {
+            let setup = model.platform.setupName.lowercased()
+            return FixStatus("No \(setup) selected", detail: "Choose the \(setup) where Steam is installed.", kind: .attention)
+        }
+        if model.platform == .crossOver && model.crossOver == nil {
+            return FixStatus("CrossOver not found", detail: "Choose a CrossOver app in Options.", kind: .attention)
+        }
         if model.game == nil { return FixStatus("Game not found", detail: "Choose the game folder to continue.", kind: .attention) }
-        if model.crossOver == nil { return FixStatus("CrossOver not found", detail: "Choose a CrossOver app in Options.", kind: .attention) }
-        if model.bottle == nil { return FixStatus("No bottle selected", detail: "Select the bottle where Steam is installed.", kind: .attention) }
         return FixStatus("Fix not applied", detail: model.notice ?? (model.otherDLL ? "The existing input DLL will be backed up." : nil), kind: .idle)
     }
 
@@ -165,8 +264,8 @@ struct MainView: View {
                     .controlSize(.small)
             }
         }
-        .padding(.horizontal, 13)
-        .frame(height: 44)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
         .background {
             RoundedRectangle(cornerRadius: 9)
                 .fill(status.kind == .success ? green.opacity(0.10) :
@@ -177,14 +276,17 @@ struct MainView: View {
 
     private var actions: some View {
         HStack(spacing: 10) {
-            Menu {
-                if let crossOver = model.crossOver { Text(crossOver.deletingPathExtension().lastPathComponent) }
-                Button("Choose CrossOver App…", action: model.chooseCrossOver)
-                Button("Choose Bottle Folder…", action: model.chooseBottle)
-            } label: { Text("Options") }
+            if model.platform == .crossOver {
+                Menu {
+                    if let crossOver = model.crossOver { Text(crossOver.deletingPathExtension().lastPathComponent) }
+                    Button("Choose CrossOver App…", action: model.chooseCrossOver)
+                } label: {
+                    Text("Options")
+                }
                 .menuStyle(.borderedButton)
                 .fixedSize()
                 .disabled(model.busy)
+            }
             Button("Undo Fix") { model.perform(.removing) }
                 .help("Restore the original game files and settings")
                 .disabled(!model.ready || !model.installed)

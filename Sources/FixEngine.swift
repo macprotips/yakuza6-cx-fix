@@ -7,24 +7,25 @@ struct FixError: LocalizedError {
     init(_ message: String) { self.message = message }
 }
 
-struct Bottle: Identifiable, Hashable, Codable {
+struct WinePrefix: Identifiable, Hashable {
     let url: URL
     var id: String { url.path }
-    var name: String { url.lastPathComponent }
-    var root: URL { url.deletingLastPathComponent() }
+    var wrapper: SikarugirWrapper? = nil
+    var name: String { wrapper?.app.deletingPathExtension().lastPathComponent ?? url.lastPathComponent }
+    var platform: String { wrapper == nil ? "CrossOver" : "Sikarugir" }
 }
 
 struct GameLocation: Identifiable, Hashable {
     let folder: URL
-    let bottle: Bottle?
-    var id: String { folder.path + (bottle?.id ?? "") }
+    let prefix: WinePrefix?
+    var id: String { folder.path + (prefix?.id ?? "") }
 }
 
 struct Installation: Codable {
     var version = 1
     let gamePath: String
     let bottlePath: String
-    let crossOverPath: String
+    let crossOverPath: String?
     let installedHash: String
     let originalDLLHash: String?
     let originalOverride: String?
@@ -65,42 +66,69 @@ enum Files {
 }
 
 struct WineRunner {
-    let crossOver: URL
-    let bottle: Bottle
+    let prefix: WinePrefix
+    let crossOver: URL?
     let logFolder: URL
-    var wine: URL { crossOver.appendingPathComponent("Contents/SharedSupport/CrossOver/bin/wine") }
 
-    func run(_ arguments: [String], accepted: Set<Int32> = [0]) throws -> CommandResult {
-        try Files.fm.createDirectory(at: logFolder, withIntermediateDirectories: true)
-        let capture = logFolder.appendingPathComponent("command-" + UUID().uuidString + ".log")
-        Files.fm.createFile(atPath: capture.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: capture)
-        let process = Process()
-        process.executableURL = wine
-        process.arguments = ["--bottle", bottle.name, "--no-update", "--no-gui"] + arguments
+    private var cleanEnvironment: [String: String] {
         var environment = ProcessInfo.processInfo.environment
-        // A launcher must never inherit a different, already-initialized Wine environment.
-        for key in ["CX_INITIALIZED", "CX_BOTTLE", "CX_ROOT", "WINEPREFIX", "WINELOADER", "WINESERVER", "WINEDLLPATH", "WINEDLLOVERRIDES", "CX_LOG", "CX_DEBUGMSG", "WINEDEBUG"] {
+        // A command must use the selected prefix even when launched from another Wine environment.
+        for key in ["CX_INITIALIZED", "CX_BOTTLE", "CX_BOTTLE_PATH", "CX_ROOT", "WINEPREFIX",
+                    "WINELOADER", "WINESERVER", "WINEDLLPATH", "WINEDLLOVERRIDES", "WINEARCH",
+                    "CX_LOG", "CX_DEBUGMSG", "WINEDEBUG"] {
             environment.removeValue(forKey: key)
         }
-        environment["CX_BOTTLE_PATH"] = bottle.root.path
+        return environment
+    }
+
+    func run(_ arguments: [String], accepted: Set<Int32> = [0]) throws -> CommandResult {
+        var environment = cleanEnvironment
+        if let wrapper = prefix.wrapper {
+            try environment.merge(wrapper.wineEnvironment()) { _, value in value }
+            return try run(wrapper.wine, arguments, environment: environment, accepted: accepted)
+        }
+        guard let crossOver else { throw FixError("Choose a CrossOver app in Options.") }
+        environment["CX_BOTTLE_PATH"] = prefix.url.deletingLastPathComponent().path
+        let wine = crossOver.appendingPathComponent("Contents/SharedSupport/CrossOver/bin/wine")
+        let flags = ["--bottle", prefix.name, "--no-update", "--no-gui"]
+        return try run(wine, flags + arguments, environment: environment, accepted: accepted)
+    }
+
+    private func run(_ executable: URL, _ arguments: [String], environment: [String: String],
+                     accepted: Set<Int32> = [0], launch: Bool = false) throws -> CommandResult {
+        try Files.fm.createDirectory(at: logFolder, withIntermediateDirectories: true)
+        let capture = logFolder.appendingPathComponent(launch ? "sikarugir-launch.log" : "command-" + UUID().uuidString + ".log")
+        Files.fm.createFile(atPath: capture.path, contents: nil)
+        defer { if !launch { try? Files.fm.removeItem(at: capture) } }
+        let handle = try FileHandle(forWritingTo: capture)
+        defer { try? handle.close() }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
         process.environment = environment
         process.standardOutput = handle
         process.standardError = handle
         try process.run()
+        if launch { return CommandResult(code: 0, output: "") }
         DispatchQueue.global().asyncAfter(deadline: .now() + 40) {
             if process.isRunning { process.terminate() }
         }
         process.waitUntilExit()
-        try? handle.close()
         let output = Files.text(capture)
-        try? Files.fm.removeItem(at: capture)
-        if !accepted.contains(process.terminationStatus) {
+        if process.terminationReason != .exit || !accepted.contains(process.terminationStatus) {
             let details = logFolder.appendingPathComponent("last-error.log")
             try? output.write(to: details, atomically: true, encoding: .utf8)
-            throw FixError("CrossOver couldn’t complete this step. Quit the game and try again. Details are in \(details.path).")
+            throw FixError("\(prefix.platform) couldn’t complete this step. Quit the game and try again. Details are in \(details.path).")
         }
         return CommandResult(code: process.terminationStatus, output: output)
+    }
+
+    func launchSikarugir(_ wrapper: SikarugirWrapper, steam: URL) throws {
+        var environment = cleanEnvironment
+        environment["Y6_CLAMP_SAMPLES"] = "1"
+        environment["ROSETTA_ADVERTISE_AVX"] = "1"
+        let batch = try wrapper.steamLaunchScript(steam: steam, in: logFolder)
+        _ = try run(wrapper.launcher, ["WSS-installer", batch.path], environment: environment, launch: true)
     }
 
     func ensureGameClosed() throws {
@@ -138,7 +166,24 @@ enum Discovery {
             Files.exists($0.appendingPathComponent("Contents/SharedSupport/CrossOver/lib/dxmt"))
         }
     }
-    static func bottles() -> [Bottle] {
+    static func sikarugirWrappers(in roots: [URL] = [
+        home.appendingPathComponent("Applications/Sikarugir"), home.appendingPathComponent("Applications"),
+        URL(fileURLWithPath: "/Applications/Sikarugir"), URL(fileURLWithPath: "/Applications")
+    ]) -> [WinePrefix] {
+        var seen = Set<String>()
+        return roots.flatMap { (try? Files.fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
+            .filter { $0.pathExtension.lowercased() == "app" }
+            .compactMap { SikarugirWrapper(app: $0) }
+            .filter { seen.insert($0.prefix.path).inserted }
+            .map { WinePrefix(url: $0.prefix, wrapper: $0) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    static func crossOverBottle(_ url: URL) -> WinePrefix? {
+        let config = url.appendingPathComponent("cxbottle.conf")
+        guard Files.exists(config), !Files.text(config).contains("\"WineArch\" = \"arm64\"") else { return nil }
+        return WinePrefix(url: Files.canonical(url))
+    }
+    static func crossOverBottles() -> [WinePrefix] {
         let support = home.appendingPathComponent("Library/Application Support/CrossOver")
         var roots = [support.appendingPathComponent("Bottles")]
         let config = Files.text(support.appendingPathComponent("CrossOver.conf"))
@@ -150,34 +195,35 @@ enum Discovery {
         }
         var found = Set<String>()
         return roots.flatMap { (try? Files.fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
-            .filter { url in
-                let conf = Files.text(url.appendingPathComponent("cxbottle.conf"))
-                return Files.exists(url.appendingPathComponent("cxbottle.conf")) &&
-                    !conf.contains("\"WineArch\" = \"arm64\"") && found.insert(Files.canonical(url).path).inserted
-            }.map { Bottle(url: Files.canonical($0)) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .compactMap(crossOverBottle)
+            .filter { found.insert($0.id).inserted }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
-    static func steamFolder(_ bottle: Bottle) -> URL? {
+    static func steamFolder(_ prefix: WinePrefix) -> URL? {
         let candidates = ["drive_c/Program Files (x86)/Steam", "drive_c/Program Files/Steam"]
-        return candidates.map { bottle.url.appendingPathComponent($0) }.first { Files.exists($0.appendingPathComponent("steam.exe")) }
+        return candidates.map { prefix.url.appendingPathComponent($0) }.first { Files.exists($0.appendingPathComponent("steam.exe")) }
     }
-    static func unixPath(_ path: String, bottle: Bottle) -> URL? {
+    static func unixPath(_ path: String, prefix: WinePrefix) -> URL? {
         let path = path.replacingOccurrences(of: "\\\\", with: "\\")
         if path.hasPrefix("/") { return URL(fileURLWithPath: path) }
         guard path.count >= 3, path[path.index(after: path.startIndex)] == ":" else { return nil }
         let letter = path.prefix(1).lowercased()
-        let device = bottle.url.appendingPathComponent("dosdevices/\(letter):")
+        let device = prefix.url.appendingPathComponent("dosdevices/\(letter):")
         guard Files.exists(device) else { return nil }
         let tail = String(path.dropFirst(3)).replacingOccurrences(of: "\\", with: "/")
         return Files.canonical(device).appendingPathComponent(tail)
     }
-    static func libraries(_ bottle: Bottle) -> [URL] {
-        guard let steam = steamFolder(bottle) else { return [] }
+    static func libraries(_ prefix: WinePrefix) -> [URL] {
+        guard let steam = steamFolder(prefix) else { return [] }
         var result = [steam]
         let vdf = Files.text(steam.appendingPathComponent("steamapps/libraryfolders.vdf"))
         for row in Files.matches(#""path"\s+"((?:\\.|[^"\\])*)""#, vdf) {
-            if let url = unixPath(row[1], bottle: bottle) { result.append(url) }
+            if let url = unixPath(row[1], prefix: prefix) { result.append(url) }
         }
         return result
+    }
+    static func gameFolders(in prefix: WinePrefix) -> [URL] {
+        libraries(prefix).compactMap(gameInLibrary)
     }
     static func gameInLibrary(_ library: URL) -> URL? {
         let apps = library.appendingPathComponent("steamapps")
@@ -186,15 +232,13 @@ enum Discovery {
         let folder = apps.appendingPathComponent("common").appendingPathComponent(install[1])
         return Files.exists(folder.appendingPathComponent("Yakuza6.exe")) ? Files.canonical(folder) : nil
     }
-    static func games(in bottles: [Bottle]) -> [GameLocation] {
+    static func games(in prefixes: [WinePrefix]) -> [GameLocation] {
         var games: [GameLocation] = []
         var seen = Set<String>()
-        for bottle in bottles {
-            for library in libraries(bottle) {
-                if let folder = gameInLibrary(library) {
-                    let game = GameLocation(folder: folder, bottle: bottle)
-                    if seen.insert(game.id).inserted { games.append(game) }
-                }
+        for prefix in prefixes {
+            for folder in gameFolders(in: prefix) {
+                let game = GameLocation(folder: folder, prefix: prefix)
+                if seen.insert(game.id).inserted { games.append(game) }
             }
         }
         // Check conventional external Steam libraries without crawling the drive.
@@ -203,7 +247,7 @@ enum Discovery {
             for relative in ["SteamLibrary", "Steam PC", ""] {
                 let library = relative.isEmpty ? volume : volume.appendingPathComponent(relative)
                 if let folder = gameInLibrary(library), !games.contains(where: { $0.folder == folder }) {
-                    games.append(GameLocation(folder: folder, bottle: nil))
+                    games.append(GameLocation(folder: folder, prefix: nil))
                 }
             }
         }
@@ -252,7 +296,7 @@ struct FixEngine {
         try encoder.encode(record).write(to: manifest, options: .atomic)
     }
     func isInstalled() -> Bool {
-        guard let record = try? record(), record.complete, record.bottlePath == runner.bottle.id else { return false }
+        guard let record = try? record(), record.complete, record.bottlePath == runner.prefix.id else { return false }
         return (try? Files.hash(target)) == record.installedHash
     }
     func apply() throws {
@@ -260,8 +304,10 @@ struct FixEngine {
         guard Files.exists(payload) else { throw FixError("The app’s fix file is missing. Download a fresh copy of the app.") }
         try runner.ensureGameClosed()
         if let old = try record() {
-            guard old.bottlePath == runner.bottle.id else {
-                throw FixError("This game was fixed using the \(URL(fileURLWithPath: old.bottlePath).lastPathComponent) bottle. Select that bottle to manage or undo the fix.")
+            guard old.bottlePath == runner.prefix.id else {
+                let path = URL(fileURLWithPath: old.bottlePath)
+                let setup = path.pathComponents.last(where: { $0.hasSuffix(".app") }) ?? path.lastPathComponent
+                throw FixError("This game was fixed using \(setup). Select that setup to manage or undo the fix.")
             }
             if old.complete && (try? Files.hash(target)) == old.installedHash {
                 // Reapplying must never replace the original backup.
@@ -274,8 +320,8 @@ struct FixEngine {
         let originalHash = Files.exists(target) ? try Files.hash(target) : nil
         try Files.fm.createDirectory(at: recordFolder, withIntermediateDirectories: true)
         if originalHash != nil { try Files.fm.copyItem(at: target, to: backup) }
-        var installation = Installation(gamePath: game.path, bottlePath: runner.bottle.id,
-            crossOverPath: runner.crossOver.path, installedHash: try Files.hash(payload),
+        var installation = Installation(gamePath: game.path, bottlePath: runner.prefix.id,
+            crossOverPath: runner.crossOver?.path, installedHash: try Files.hash(payload),
             originalDLLHash: originalHash, originalOverride: originalOverride, installedAt: Date(), complete: false)
         try save(installation)
         do {
@@ -300,8 +346,8 @@ struct FixEngine {
     }
     func undo() throws {
         try runner.ensureGameClosed()
-        guard let installation = try record() else { throw FixError("There is no fix to undo for this game and bottle.") }
-        guard installation.bottlePath == runner.bottle.id else { throw FixError("Select the bottle used to apply this fix before undoing it.") }
+        guard let installation = try record() else { throw FixError("There is no fix to undo for this game folder.") }
+        guard installation.bottlePath == runner.prefix.id else { throw FixError("Select the setup used to apply this fix before undoing it.") }
         let currentHash = try? Files.hash(target)
         guard currentHash == nil || currentHash == installation.installedHash || currentHash == installation.originalDLLHash else {
             throw FixError("dinput8.dll changed after installation. It was left untouched. Your original backup is at \(backup.path).")
@@ -316,8 +362,17 @@ struct FixEngine {
     func play() throws {
         guard isInstalled() else { throw FixError("Apply the fix before playing.") }
         try runner.ensureGameClosed()
-        guard let steam = Discovery.steamFolder(runner.bottle) else {
-            throw FixError("Steam wasn’t found in this bottle. Choose the bottle where you installed Steam.")
+        guard let steam = Discovery.steamFolder(runner.prefix) else {
+            throw FixError("Steam is missing from the selected setup.")
+        }
+        if let wrapper = runner.prefix.wrapper {
+            try wrapper.checkGraphicsSettings()
+            let gamePath = Files.canonical(game).path
+            guard Discovery.gameFolders(in: runner.prefix).contains(where: { $0.path == gamePath }) else {
+                throw FixError("Add this game’s library in the selected wrapper’s Steam, then try again.")
+            }
+            try runner.launchSikarugir(wrapper, steam: steam)
+            return
         }
         _ = try runner.run(["--no-wait", steam.appendingPathComponent("steam.exe").path, "-silent"])
         Thread.sleep(forTimeInterval: 10)

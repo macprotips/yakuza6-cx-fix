@@ -9,7 +9,7 @@ enum SelfTests {
         let root = fm.temporaryDirectory.appendingPathComponent("y6fix-test-" + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let game = root.appendingPathComponent("Game")
-        let bottle = Bottle(url: root.appendingPathComponent("Bottles/Test Bottle"))
+        let bottle = WinePrefix(url: root.appendingPathComponent("Bottles/Test Bottle"))
         let app = root.appendingPathComponent("CrossOver Preview.app")
         let bin = app.appendingPathComponent("Contents/SharedSupport/CrossOver/bin")
         for folder in [game.appendingPathComponent("data"), bottle.url, bin] {
@@ -50,7 +50,7 @@ enum SelfTests {
         let override = bin.appendingPathComponent("override")
         let target = game.appendingPathComponent("dinput8.dll")
         let support = root.appendingPathComponent("Support")
-        let runner = WineRunner(crossOver: app, bottle: bottle, logFolder: support.appendingPathComponent("Logs"))
+        let runner = WineRunner(prefix: bottle, crossOver: app, logFolder: support.appendingPathComponent("Logs"))
         let engine = FixEngine(payload: payload, support: support, runner: runner, game: game)
         try Data("original-mod".utf8).write(to: target)
         try "builtin".write(to: override, atomically: true, encoding: .utf8)
@@ -66,7 +66,7 @@ enum SelfTests {
         print("PASS apply, existing-mod backup, registry override, idempotent reapply")
 
         let other = FixEngine(payload: payload, support: support,
-            runner: WineRunner(crossOver: app, bottle: Bottle(url: root.appendingPathComponent("Other Bottle")), logFolder: runner.logFolder), game: game)
+            runner: WineRunner(prefix: WinePrefix(url: root.appendingPathComponent("Other Bottle")), crossOver: app, logFolder: runner.logFolder), game: game)
         do { try other.apply(); throw FixError("Second bottle should not replace the first backup") }
         catch let error as FixError { try check(error.message.contains("fixed using"), "Wrong multi-bottle protection") }
         try engine.undo()
@@ -116,6 +116,51 @@ enum SelfTests {
         try check(Discovery.libraries(bottle).contains(where: { Files.canonical($0).path == Files.canonical(library).path }), "Windows Steam-library path was not resolved")
         try check(Discovery.games(in: [bottle]).contains(where: { $0.folder.path == Files.canonical(game).path }), "Steam manifest detection failed")
         try check(Discovery.validateGame(game.appendingPathComponent("Yakuza6.exe")).path == Files.canonical(game).path, "Manual executable selection failed")
+        let wrapperApp = root.appendingPathComponent("Steam Test.app")
+        let contents = wrapperApp.appendingPathComponent("Contents")
+        let wrapperBin = contents.appendingPathComponent("SharedSupport/wine/bin")
+        let macOS = contents.appendingPathComponent("MacOS")
+        let wrapperPrefix = contents.appendingPathComponent("SharedSupport/prefix")
+        let wrappedSteam = wrapperPrefix.appendingPathComponent("drive_c/Program Files (x86)/Steam")
+        let mappedDrives = wrapperPrefix.appendingPathComponent("dosdevices")
+        for folder in [wrapperBin, macOS, wrappedSteam.appendingPathComponent("steamapps"), mappedDrives] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let info: [String: Any] = [
+            "CFBundleIdentifier": "com.SikarugirNavyWrapper.SteamTest",
+            "CFBundleExecutable": "launcher",
+            "CFBundlePackageType": "APPL"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let launcher = macOS.appendingPathComponent("launcher")
+        try "#!/bin/sh\nexit 0\n".write(to: launcher, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+        let wrappedWine = wrapperBin.appendingPathComponent("wine")
+        let prefixGuard = #"[[ "$WINEPREFIX" -ef "${ROOT:h:h}/prefix" && -z "${CX_BOTTLE_PATH:-}" ]] || exit 89"#
+        try script.replacingOccurrences(of: "shift 4", with: prefixGuard)
+            .write(to: wrappedWine, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrappedWine.path)
+        try fm.copyItem(at: steam.appendingPathComponent("steam.exe"), to: wrappedSteam.appendingPathComponent("steam.exe"))
+        try fm.copyItem(at: steam.appendingPathComponent("steamapps/libraryfolders.vdf"),
+                        to: wrappedSteam.appendingPathComponent("steamapps/libraryfolders.vdf"))
+        try fm.createSymbolicLink(at: mappedDrives.appendingPathComponent("i:"), withDestinationURL: root.appendingPathComponent("Volume"))
+        let wrappers = Discovery.sikarugirWrappers(in: [root, root])
+        try check(wrappers.count == 1, "Sikarugir discovery missed or duplicated the wrapper")
+        let wrapped = wrappers[0]
+        try check(Discovery.gameFolders(in: wrapped).contains(Files.canonical(game)), "Sikarugir Steam-library discovery failed")
+        let wrappedRunner = WineRunner(prefix: wrapped, crossOver: nil, logFolder: runner.logFolder)
+        let wrappedEngine = FixEngine(payload: payload, support: root.appendingPathComponent("Wrapper Support"), runner: wrappedRunner, game: game)
+        try wrappedEngine.apply()
+        try check(wrappedRunner.overrideValue() == "native,builtin", "Sikarugir registry override missing")
+        try wrappedEngine.play()
+        let launchScript = Files.text(runner.logFolder.appendingPathComponent("launch-steam-Program Files (x86).bat"))
+        try check(launchScript.contains("-applaunch 1388590"), "Sikarugir did not request the game from Steam")
+        try wrappedEngine.undo()
+        try check(wrappedRunner.overrideValue() == nil, "Sikarugir registry override was not removed")
+        try check(Files.text(target) == "new-user-mod", "Sikarugir undo did not restore the original DLL")
+        print("PASS Sikarugir wrapper discovery, Steam launch request, apply and undo without CrossOver")
+
         pe[132] = 0xaa; try pe.write(to: game.appendingPathComponent("Yakuza6.exe"))
         do { _ = try Discovery.validateGame(game); throw FixError("Wrong executable architecture accepted") }
         catch let error as FixError { try check(error.message.contains("x86-64"), "Wrong executable validation error") }
