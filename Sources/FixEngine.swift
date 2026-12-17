@@ -83,10 +83,6 @@ struct WineRunner {
 
     func run(_ arguments: [String], accepted: Set<Int32> = [0]) throws -> CommandResult {
         var environment = cleanEnvironment
-        if let wrapper = prefix.wrapper {
-            try environment.merge(wrapper.wineEnvironment()) { _, value in value }
-            return try run(wrapper.wine, arguments, environment: environment, accepted: accepted)
-        }
         guard let crossOver else { throw FixError("Choose a CrossOver app in Options.") }
         environment["CX_BOTTLE_PATH"] = prefix.url.deletingLastPathComponent().path
         let wine = crossOver.appendingPathComponent("Contents/SharedSupport/CrossOver/bin/wine")
@@ -132,7 +128,7 @@ struct WineRunner {
     }
 
     func ensureGameClosed() throws {
-        let result = try run(["tasklist", "/fi", "IMAGENAME eq Yakuza6.exe", "/nh"])
+        let result = try maintenance(.listGame)
         if !Files.matches(#"(?m)^\s*Yakuza6\.exe\s+\d+"#, result.output).isEmpty {
             throw FixError("Quit Yakuza 6, then try again. Steam can stay open.")
         }
@@ -140,7 +136,7 @@ struct WineRunner {
 
     static let key = #"HKEY_CURRENT_USER\Software\Wine\AppDefaults\Yakuza6.exe\DllOverrides"#
     func overrideValue() throws -> String? {
-        let result = try run(["reg.exe", "query", Self.key, "/v", "dinput8"], accepted: [0, 1])
+        let result = try maintenance(.readOverride)
         if result.code == 1 { return nil }
         guard let row = Files.matches(#"(?m)^\s*dinput8\s+REG_SZ\s+([^\r\n]*)"#, result.output).first else {
             throw FixError("The game already has a DLL override in an unsupported format. Nothing was changed.")
@@ -148,10 +144,40 @@ struct WineRunner {
         return row[1].trimmingCharacters(in: .whitespaces)
     }
     func setOverride(_ value: String?) throws {
-        if let value = value {
-            _ = try run(["reg.exe", "add", Self.key, "/v", "dinput8", "/t", "REG_SZ", "/d", value, "/f"])
-        } else {
-            _ = try run(["reg.exe", "delete", Self.key, "/v", "dinput8", "/f"], accepted: [0, 1])
+        _ = try maintenance(.writeOverride(value))
+    }
+
+    private func maintenance(_ command: WineMaintenance) throws -> CommandResult {
+        if let wrapper = prefix.wrapper {
+            // Run maintenance through the same launcher that starts the wrapper's Wine session.
+            return try wrapper.runMaintenance(command, environment: cleanEnvironment, logFolder: logFolder)
+        }
+        return try run(command.arguments, accepted: command.accepted)
+    }
+}
+
+enum WineMaintenance {
+    case listGame
+    case readOverride
+    case writeOverride(String?)
+
+    var arguments: [String] {
+        switch self {
+        case .listGame:
+            return ["tasklist", "/fi", "IMAGENAME eq Yakuza6.exe", "/nh"]
+        case .readOverride:
+            return ["reg.exe", "query", WineRunner.key, "/v", "dinput8"]
+        case .writeOverride(let value?):
+            return ["reg.exe", "add", WineRunner.key, "/v", "dinput8", "/t", "REG_SZ", "/d", value, "/f"]
+        case .writeOverride(nil):
+            return ["reg.exe", "delete", WineRunner.key, "/v", "dinput8", "/f"]
+        }
+    }
+
+    var accepted: Set<Int32> {
+        switch self {
+        case .readOverride, .writeOverride(nil): return [0, 1]
+        default: return [0]
         }
     }
 }

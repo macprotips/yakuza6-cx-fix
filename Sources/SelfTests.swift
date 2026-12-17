@@ -134,12 +134,37 @@ enum SelfTests {
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
         let launcher = macOS.appendingPathComponent("launcher")
-        try "#!/bin/sh\nexit 0\n".write(to: launcher, atomically: true, encoding: .utf8)
+        let wrapperLauncher = #"""
+        #!/bin/zsh
+        set -eu
+        [[ "$1" == WSS-installer && -z "${CX_BOTTLE_PATH:-}" ]] || exit 90
+        [[ "${2:t}" == maintenance.bat ]] || exit 0
+        root="${0:A:h:h}"
+        folder="${2:h}"
+        [[ "${folder:h}" -ef "$root/SharedSupport/prefix/drive_c" ]] || exit 91
+        [[ ! -f "$root/fail-maintenance" ]] || exit 0
+        body=$(<"$2")
+        result=0
+        case "$body" in
+          *tasklist*) : ;;
+          *"reg.exe query"*)
+            if [[ -f "$root/override" ]]; then
+                print "    dinput8    REG_SZ    $(cat "$root/override")" > "$folder/output.txt"
+            else
+                result=1
+            fi ;;
+          *"reg.exe import"*)
+            [[ -s "$folder/override.reg" ]] || exit 92
+            print -rn -- "native,builtin" > "$root/override" ;;
+          *"reg.exe delete"*) rm -f "$root/override" ;;
+          *) exit 93 ;;
+        esac
+        print "$result" > "$folder/result.txt"
+        """#
+        try wrapperLauncher.write(to: launcher, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
         let wrappedWine = wrapperBin.appendingPathComponent("wine")
-        let prefixGuard = #"[[ "$WINEPREFIX" -ef "${ROOT:h:h}/prefix" && -z "${CX_BOTTLE_PATH:-}" ]] || exit 89"#
-        try script.replacingOccurrences(of: "shift 4", with: prefixGuard)
-            .write(to: wrappedWine, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nexit 89\n".write(to: wrappedWine, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrappedWine.path)
         try fm.copyItem(at: steam.appendingPathComponent("steam.exe"), to: wrappedSteam.appendingPathComponent("steam.exe"))
         try fm.copyItem(at: steam.appendingPathComponent("steamapps/libraryfolders.vdf"),
@@ -151,6 +176,11 @@ enum SelfTests {
         try check(Discovery.gameFolders(in: wrapped).contains(Files.canonical(game)), "Sikarugir Steam-library discovery failed")
         let wrappedRunner = WineRunner(prefix: wrapped, crossOver: nil, logFolder: runner.logFolder)
         let wrappedEngine = FixEngine(payload: payload, support: root.appendingPathComponent("Wrapper Support"), runner: wrappedRunner, game: game)
+        let failMaintenance = contents.appendingPathComponent("fail-maintenance")
+        try Data().write(to: failMaintenance)
+        do { try wrappedRunner.ensureGameClosed(); throw FixError("Expected a failed wrapper command") }
+        catch let error as FixError { try check(error.message.contains("couldn’t complete"), "Missing wrapper command result was accepted") }
+        try fm.removeItem(at: failMaintenance)
         try wrappedEngine.apply()
         try check(wrappedRunner.overrideValue() == "native,builtin", "Sikarugir registry override missing")
         try wrappedEngine.play()
